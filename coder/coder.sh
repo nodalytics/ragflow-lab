@@ -14,6 +14,7 @@
 #                  abliterated GGUF, kept loaded; and the stock qwen3.8:27b). One model fits on the GPU at a time: asking for another swaps it in.
 #   CODER_GPU      which GPU, by a word of its name (default 4090)
 #   CODER_CONTEXT  context length in tokens (default 98304: 22 of the 4090's 24 GB with qwen3.8:27b; 131072 spills)
+#   CODER_PARALLEL requests served at once, each with the full context (default 1); each extra one costs its cache
 #   CODER_PORT     the lab port, on 127.0.0.1 (default 11435)
 #   CODER_IMAGE    the Ollama image (default ollama/ollama:latest)
 #   CODER_DIR      models and keys (default ~/coder)
@@ -24,6 +25,7 @@ C=${CODER_DIR:-$HOME/coder}
 MODELS=${CODER_MODELS:-qwen3.8:27b qwen3.8-abliterated:27b=hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Q4_K_M}
 GPU=${CODER_GPU:-4090}
 CTX=${CODER_CONTEXT:-98304}
+PAR=${CODER_PARALLEL:-1}
 PORT=${CODER_PORT:-11435}
 IMAGE=${CODER_IMAGE:-ollama/ollama:latest}
 NAME=coder-ollama
@@ -38,15 +40,16 @@ gpu_uuid() {
   nvidia-smi --query-gpu=uuid,name --format=csv,noheader | awk -F', ' -v g="$GPU" 'index($2, g) {print $1; exit}'
 }
 # the settings that decide whether a running container can be kept
-config() { printf '%s|%s|%s|%s|%s' "$IMAGE" "$(gpu_uuid)" "$CTX" "$PORT" "v1"; }
+config() { printf '%s|%s|%s|%s|%s|%s' "$IMAGE" "$(gpu_uuid)" "$CTX" "$PORT" "$PAR" "v1"; }
 
 check_settings() {
   [ -n "$FIRST" ] || { echo "CODER_MODELS is empty" >&2; exit 1; }
   [ "$CTX" -ge 8192 ] || { echo "CODER_CONTEXT $CTX is too small for a coding agent" >&2; exit 1; }
+  case $PAR in [1-8]) ;; *) echo "CODER_PARALLEL $PAR: 1 to 8" >&2; exit 1 ;; esac
   for m in $MODELS; do
     case $m in *[!A-Za-z0-9._:/=-]*) echo "bad model name: $m" >&2; exit 1 ;; esac
   done
-  echo "models: $NAMES(loaded: $FIRST), GPU: $GPU, context: $CTX, port 127.0.0.1:$PORT, image: $IMAGE"
+  echo "models: $NAMES(loaded: $FIRST), GPU: $GPU, context: $CTX, parallel: $PAR, port 127.0.0.1:$PORT, image: $IMAGE"
 }
 
 case $CMD in
@@ -143,7 +146,7 @@ up)
     docker run -d --name "$NAME" --restart unless-stopped --gpus "device=$uuid" \
       -p "127.0.0.1:$PORT:11434" --mount "type=bind,source=$C/models,target=/root/.ollama" \
       -e OLLAMA_CONTEXT_LENGTH="$CTX" -e OLLAMA_FLASH_ATTENTION=1 -e OLLAMA_KV_CACHE_TYPE=q8_0 \
-      -e OLLAMA_KEEP_ALIVE=-1 -e OLLAMA_MAX_LOADED_MODELS=1 -e OLLAMA_NUM_PARALLEL=1 \
+      -e OLLAMA_KEEP_ALIVE=-1 -e OLLAMA_MAX_LOADED_MODELS=1 -e OLLAMA_NUM_PARALLEL="$PAR" \
       --label "coder.config=$want" "$IMAGE" >/dev/null
     echo "started $NAME on the $GPU (127.0.0.1:$PORT)"
   fi
@@ -170,9 +173,15 @@ echo "pulled: '"$NAMES"'"'
   if [ "${2:-}" = --wait ]; then
     { date; docker exec "$NAME" sh -c "$pull" && eval "$load"; date; } >"$C/up.log" 2>&1 || { tail -5 "$C/up.log" >&2; exit 1; }
     tail -3 "$C/up.log"
-    docker exec "$NAME" ollama ps | awk -v m="$FIRST" '$1 == m' | grep -q "100% GPU" \
-      || { echo "$FIRST is not fully on the GPU: lower CODER_CONTEXT" >&2; docker exec "$NAME" ollama ps >&2; exit 1; }
-    echo "healthy: $FIRST fully on the $GPU, context $CTX"
+    # a user asking for the other model swaps it in at once; that one, fully on the GPU, is as good a check
+    on=""  # empty for a few seconds while a model swaps out and the next loads
+    for _ in $(seq 24); do
+      on=$(docker exec "$NAME" ollama ps | awk 'NR > 1 && /100% GPU/ {print $1; exit}')
+      [ -n "$on" ] && break
+      sleep 5
+    done
+    [ -n "$on" ] || { echo "no model fully on the GPU: lower CODER_CONTEXT or CODER_PARALLEL" >&2; docker exec "$NAME" ollama ps >&2; exit 1; }
+    echo "healthy: $on fully on the $GPU, context $CTX, $PAR at once"
   else
     (setsid nohup bash -c "date; docker exec $NAME sh -c '$pull' && $load; date" >"$C/up.log" 2>&1 </dev/null &)
     echo "pulling and loading in the background (log $C/up.log)"

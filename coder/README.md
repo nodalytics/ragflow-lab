@@ -122,7 +122,7 @@ explained the fix.
 
 ### Good to know
 
-- **One request at a time:** if two people use the model at once, the second waits until the first finishes.
+- **One request at a time:** if two people use the model at once, the second waits until the first finishes. `CODER_PARALLEL` cannot change this for the Qwen 3.8 models: Ollama (0.34.4) logs "model architecture does not currently support parallel requests" for their hybrid architecture (`qwen35`) and serves one sequence whatever the setting (tried 2026-12-21).
 - **Swapping models:** only one fits on the GPU, so the first request after switching models takes a few seconds.
 - **Errors:**
   - `401`: the key is missing or wrong, or the sudo install was not run after the key was made.
