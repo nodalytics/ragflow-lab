@@ -176,7 +176,9 @@ up)
   fetch "$SRC" || exit 1
   [ -z "$MMPROJ" ] || fetch "$MMPROJ" || exit 1
   # the move from Ollama: its container held the port. Its model store stays until purge (fetch copies from it)
-  if [ "$NAME" = coder-llama ] && docker rm -f coder-ollama >/dev/null 2>&1; then echo "removed the old Ollama container"; fi
+  if [ "$NAME" = coder-llama ] && docker inspect coder-ollama >/dev/null 2>&1; then
+    docker rm -f coder-ollama >/dev/null && echo "removed the old Ollama container"
+  fi
   want=$(config)
   have=$(docker inspect -f '{{index .Config.Labels "coder.config"}}' "$NAME" 2>/dev/null || true)
   running=$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null || echo false)
