@@ -46,7 +46,7 @@ last=$(cat "$STATE" 2>/dev/null || true)  # "<commit> <release> ok|failed"
 
 if [ "$FORCE" = 0 ] && [ "${last% *}" = "$key" ]; then
   [ "${last##* }" = failed ] && exit 0      # this exact combination already failed: wait for a change
-  coder=$(docker inspect -f "{{.State.Running}}" coder-ollama 2>/dev/null || echo false)
+  coder=$(docker inspect -f "{{.State.Running}}" coder-llama 2>/dev/null || echo false)
   enabled coder || coder=true
   [ "$installed" = "$release" ] && [ "$coder" = true ] && exit 0   # deployed and still running: nothing new
 fi

@@ -15,7 +15,7 @@ worth it.
 |---|---|
 | `lab.sh` | Runs on your machine: every command below, sent to the lab over ssh |
 | `ragflow.sh` | Runs on the lab: installs or upgrades RAGFlow, starts, stops, checks |
-| `coder/coder.sh` | Runs on the lab: the coding models (Ollama on the 4090) and their API keys |
+| `coder/coder.sh` | Runs on the lab: the coding model (llama.cpp on the 4090, two at once) and its API keys |
 | `deploy/cd.sh` | Continuous deployment, run on the lab every 5 minutes by `deploy/ragflow-cd.timer` |
 | `deploy/services` | Which services CD deploys and `install.sh` publishes: one name per line, comment one out to disable it |
 | `deploy/install.sh` | Once on the lab with sudo: the CD timer and the enabled services' nginx sites (`deploy/install-nginx.sh`) |

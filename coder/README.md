@@ -1,7 +1,7 @@
 # Coding models on the lab
 
-Coding models for opencode and other agents run on the lab's RTX 4090. They are served by Ollama, which speaks
-OpenAI's chat API with tool calls, so agents can edit files and run commands through them. It also speaks Anthropic's
+Coding models for opencode and other agents run on the lab's RTX 4090. They are served by llama.cpp's server
+(Ollama until 2026-12-21), two people at once, each with the full context. It speaks OpenAI's chat API with tool calls, so agents can edit files and run commands through them. It also speaks Anthropic's
 Messages API. They run at **https://coder.stbfarm.org/v1**, and every request needs an API key. They are set up,
 deployed and checked the same way as RAGFlow, by the same CI/CD ([../README.md](../README.md)).
 
@@ -11,7 +11,9 @@ deployed and checked the same way as RAGFlow, by the same CI/CD ([../README.md](
 
 Since 2026-12-21 it is the only model served: the stock `qwen3.8:27b` was removed, so no request swaps the loaded
 model out. The stock model was faster (67 tok/s, 109 with thinking; a median 220 s a hard coding task against 530 s,
-both solving 7 of 10), which is the cost of that choice. It calls tools, think (levels `low`, `medium` and `xhigh`; `medium` by default), and read images.
+both solving 7 of 10), which is the cost of that choice. It calls tools, reads images, and thinks before it answers. Thinking can be turned off per request with
+`"chat_template_kwargs": {"enable_thinking": false}`; Ollama's levels (`low`, `medium`, `xhigh`) are gone, and
+llama.cpp ignores `reasoning_effort` for this model (tested 2026-12-21).
 
 | File | What it does |
 |---|---|
@@ -115,8 +117,10 @@ explained the fix.
 
 ### Good to know
 
-- **One request at a time:** if two people use the model at once, the second waits until the first finishes. `CODER_PARALLEL` cannot change this for the Qwen 3.8 models: Ollama (0.34.4) logs "model architecture does not currently support parallel requests" for their hybrid architecture (`qwen35`) and serves one sequence whatever the setting (tried 2026-12-21).
-- **Swapping models:** only one fits on the GPU, so the first request after switching models takes a few seconds.
+- **Two requests at once,** each with the full 98,304-token context. A third waits for a free slot. Ollama, which
+  served the coder until 2026-12-21, could serve only one: it logs "model architecture does not currently support
+  parallel requests" for the Qwen 3.8 models' hybrid architecture (`qwen35`). llama.cpp serves them in parallel: two
+  test requests ran side by side in 18.0 s, against 24.8 s when the second had to wait (measured on the 3090).
 - **Errors:**
   - `401`: the key is missing or wrong, or the sudo install was not run after the key was made.
   - `404`: the URL is not under `/v1/`.
@@ -140,7 +144,7 @@ table above.
       capabilities: [tool_use]
   ```
 - **VS Code, Cline and Roo Code:** API provider "OpenAI Compatible", with the base URL, the key and the model name.
-- **Claude Code** works through Ollama's Anthropic Messages API:
+- **Claude Code** works through the Anthropic Messages API (text, thinking and tool use, checked 2026-12-21):
   ```sh
   ANTHROPIC_BASE_URL=https://coder.stbfarm.org ANTHROPIC_AUTH_TOKEN=$LAB_CODER_KEY claude --model qwen3.8-abliterated:27b
   ```
@@ -204,27 +208,31 @@ switching.
 ## How it is set up
 
 - **The container:**
-  - `coder-ollama`, image `ollama/ollama:latest` (0.34.4 on 2026-11-23), restarted by Docker if it stops.
+  - `coder-llama`, image `ghcr.io/ggml-org/llama.cpp:server-cuda-b12627` (pinned: change `CODER_IMAGE` to move),
+    restarted by Docker if it stops.
   - Only the RTX 4090 is visible inside, chosen by its name and fixed by its UUID.
-  - Port 127.0.0.1:11435.
-  - The models are in `~/coder/models`.
+  - Port 127.0.0.1:11435, the same as Ollama's, so nginx did not change.
+  - The model files are in `~/coder/gguf`, read-only inside: the model (16.6 GB) and its vision projector (0.9 GB),
+    each checked against Hugging Face's sha256. Ollama's old store, `~/coder/models`, stays until `coder.sh purge`.
 - **Memory:**
-  - The model stays loaded (`OLLAMA_KEEP_ALIVE=-1`).
-  - One model at a time, one request at a time.
-  - Flash attention and an 8-bit KV cache.
+  - Two slots of 98,304 tokens each, reserved at start, so memory does not grow under load: about 24.0 of the
+    card's 24.5 GB with vision. Three slots at that size do not fit.
+  - Flash attention and an 8-bit KV cache; `-t 4` CPU threads, since the GPU does the work.
 - **Sharing the lab:**
   - The research pipeline only takes a GPU with under 2 GB in use, so it leaves the 4090 alone while a model is
     loaded, and keeps the RTX PRO 6000 and the 3090.
   - `./lab.sh coder down` gives the 4090 back to training.
 - **The public site:**
   - Only `/v1/` is served: chat completions, completions, models, embeddings, responses, and Anthropic's messages.
-  - Ollama's own `/api/`, which can download and delete models, is never reachable from outside.
+  - Nothing else is reachable from outside: llama.cpp's `/health`, `/slots` and `/metrics` stay on the lab.
   - Requests are limited to 5 a second per key, with bursts of 40.
-- **Changing models:**
-  - Edit the defaults at the top of `coder.sh` (`CODER_MODELS`, `CODER_CONTEXT`, `CODER_GPU`) and push.
-  - `NAME=SOURCE` downloads any Ollama or `hf.co/...` model and serves it under a short name.
-  - CD downloads and loads the new model, and refuses to start a download with under 25 GB of disk free. Remove a
-    model you no longer list on the lab with `docker exec coder-ollama ollama rm NAME`.
+- **Changing the model:**
+  - Edit the defaults at the top of `coder.sh` (`CODER_MODEL` as `NAME=REPO/FILE.gguf` on Hugging Face,
+    `CODER_MMPROJ`, `CODER_CONTEXT`, `CODER_PARALLEL`, `CODER_GPU`) and push.
+  - CD downloads the file, checks its sha256, and refuses to start a download with under 25 GB of disk free. Remove
+    old files from `~/coder/gguf` by hand.
+  - `CODER_NAME=coder-test CODER_GPU=3090 CODER_PORT=11452 coder.sh up --wait` runs a second copy on another card,
+    to try a change without touching the live one.
 
 ## Disk space on the lab (2026-11-23)
 
@@ -244,7 +252,7 @@ below 5 GB free.
       Qwen3.8 27B reads 262,144 tokens natively (`qwen35.context_length` from Ollama's `/api/show`). It is a hybrid
       model, with full attention in 1 layer of 4 (16 of 65; 4 KV heads of 256), so its context cache is small, about
       35 KB a token at the present `q8_0` and about 18 KB at `q4_0` (an estimate). Try `CODER_CONTEXT=196608` with
-      `OLLAMA_KV_CACHE_TYPE=q4_0` in `coder.sh`: about the same 3.4 GB cache as today's 98k at `q8_0`, so it should
+      a `q4_0` cache (`-ctk q4_0 -ctv q4_0` in `coder.sh`): about the same 3.4 GB cache as today's 98k at `q8_0`, so it should
       fit the 4090 fully (`up --wait` refuses a model that spills). Then raise the opencode `limit.context` above,
       and measure memory, speed, and the time to the first token on a long prompt. Costs: a small loss of accuracy
       far back in a long context, and a restart of the coder service (about a minute). The full 262k would need the
