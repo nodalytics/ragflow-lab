@@ -11,9 +11,10 @@
 # Environment:
 #   CODER_MODELS   space-separated Ollama models, the first loaded and kept loaded; NAME=SOURCE downloads SOURCE (e.g.
 #                  a hf.co/... GGUF) and serves it as NAME (default: qwen3.8-abliterated:27b, from huihui-ai's
-#                  abliterated GGUF, kept loaded; and the stock qwen3.8:27b). One model fits on the GPU at a time: asking for another swaps it in.
+#                  abliterated GGUF, kept loaded; the only one since 2026-12-21). Models not listed are deleted on up.
+#                  One model fits on the GPU at a time: asking for another swaps it in.
 #   CODER_GPU      which GPU, by a word of its name (default 4090)
-#   CODER_CONTEXT  context length in tokens (default 98304: 22 of the 4090's 24 GB with qwen3.8:27b; 131072 spills)
+#   CODER_CONTEXT  context length in tokens (default 98304: 19-22 of the 4090's 24 GB with a 27B model; 131072 spills)
 #   CODER_PARALLEL requests served at once, each with the full context (default 1); each extra one costs its cache
 #   CODER_PORT     the lab port, on 127.0.0.1 (default 11435)
 #   CODER_IMAGE    the Ollama image (default ollama/ollama:latest)
@@ -22,7 +23,7 @@ set -euo pipefail
 
 CMD=${1:-status}
 C=${CODER_DIR:-$HOME/coder}
-MODELS=${CODER_MODELS:-qwen3.8:27b qwen3.8-abliterated:27b=hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Q4_K_M}
+MODELS=${CODER_MODELS:-qwen3.8-abliterated:27b=hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Q4_K_M}
 GPU=${CODER_GPU:-4090}
 CTX=${CODER_CONTEXT:-98304}
 PAR=${CODER_PARALLEL:-1}
@@ -161,6 +162,10 @@ for m in '"$MODELS"'; do
     echo "pulling $src"; ollama pull "$src" >/dev/null
     if [ "$src" != "$name" ]; then ollama cp "$src" "$name" && ollama rm "$src" >/dev/null; fi
   fi
+done
+# only the listed models are served: any other pulled model is deleted, so prod matches CODER_MODELS
+for m in $(ollama list | awk "NR > 1 {print \$1}"); do
+  case " '"$NAMES"' " in *" $m "*) ;; *) echo "removing $m (not in CODER_MODELS)"; ollama rm "$m" >/dev/null ;; esac
 done
 echo "pulled: '"$NAMES"'"'
   missing=0
