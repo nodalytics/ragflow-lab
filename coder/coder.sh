@@ -21,6 +21,9 @@
 #   CODER_IMAGE    the llama.cpp server image (default pinned: ghcr.io/ggml-org/llama.cpp:server-cuda-b12627)
 #   CODER_DIR      model files and keys (default ~/coder)
 #   CODER_NAME     the container (default coder-llama; another name runs a second copy, e.g. to test on another GPU)
+# The server has no network (--network none): llama.cpp downloads any image URL it is sent, so with a network any key
+# could make the lab fetch private addresses. It serves on a Unix socket in $C/run; NAME-port (socat) publishes that
+# on 127.0.0.1:CODER_PORT, inbound only.
 set -euo pipefail
 
 CMD=${1:-status}
@@ -34,6 +37,8 @@ PAR=${CODER_PARALLEL:-2}
 PORT=${CODER_PORT:-11435}
 IMAGE=${CODER_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda-b12627}
 NAME=${CODER_NAME:-coder-llama}
+FWD=$NAME-port
+SOCAT=alpine/socat@sha256:9377a8c05fe81402d2f68885eb417d485c02c1456b9ca6b8b60ce09064252908
 KEYS=$C/api-keys
 G=$C/gguf
 SERVED=${MODEL%%=*}
@@ -45,7 +50,7 @@ gpu_uuid() {
   nvidia-smi --query-gpu=uuid,name --format=csv,noheader | awk -F', ' -v g="$GPU" 'index($2, g) {print $1; exit}'
 }
 # the settings that decide whether a running container can be kept
-config() { printf '%s|%s|%s|%s|%s|%s|%s|%s' "$IMAGE" "$(gpu_uuid)" "$SRC" "$MMPROJ" "$CTX" "$PAR" "$PORT" "v2"; }
+config() { printf '%s|%s|%s|%s|%s|%s|%s' "$IMAGE" "$(gpu_uuid)" "$SRC" "$MMPROJ" "$CTX" "$PAR" "v3"; }
 
 check_settings() {
   case $SRC in */*/*.gguf) ;; *) echo "CODER_MODEL must be NAME=REPO/FILE.gguf" >&2; exit 1 ;; esac
@@ -91,7 +96,7 @@ check)
 
 status)
   if ! docker inspect "$NAME" >/dev/null 2>&1; then echo "not running (no $NAME container)"; exit 0; fi
-  docker ps -a --filter "name=^$NAME$" --format '{{.Names}}\t{{.Status}}\t{{.Ports}}'
+  docker ps -a --filter "name=^$NAME$" --filter "name=^$FWD$" --format '{{.Names}}\t{{.Status}}\t{{.Ports}}'
   printf 'health: %s\n' "$(api /health 2>/dev/null || echo FAILED)"
   printf 'busy slots: %s\n' "$(api /slots 2>/dev/null | python3 -c 'import json,sys; s=json.load(sys.stdin); print(sum(1 for x in s if x.get("is_processing")), "of", len(s))' 2>/dev/null || echo '?')"
   printf 'api /v1/models: %s\n' "$(api /v1/models >/dev/null 2>&1 && echo ok || echo FAILED)"
@@ -122,7 +127,7 @@ guard)
   fi
   touch "$last"
   echo "guard: $problem; restarting $NAME"
-  docker restart "$NAME" >/dev/null
+  docker restart "$NAME" "$FWD" >/dev/null
   for _ in $(seq 90); do api /health >/dev/null 2>&1 && break; sleep 2; done
   if api /health >/dev/null 2>&1; then
     bash "$ALERT" coder-restarted "coder: $problem; restarted, answering again"
@@ -132,10 +137,11 @@ guard)
   fi ;;
 
 down)
+  docker rm -f "$FWD" >/dev/null 2>&1 || true
   docker rm -f "$NAME" >/dev/null 2>&1 && echo "stopped" || echo "not running" ;;
 
 purge)
-  docker rm -f "$NAME" >/dev/null 2>&1 || true
+  docker rm -f "$NAME" "$FWD" >/dev/null 2>&1 || true
   rm -rf "${C:?}/gguf"
   if [ -d "$C/models" ]; then  # Ollama's old store, written by its container as root
     docker run --rm --entrypoint sh --mount "type=bind,source=$C,target=/x" "$IMAGE" -c 'rm -rf /x/models'
@@ -175,18 +181,27 @@ up)
   have=$(docker inspect -f '{{index .Config.Labels "coder.config"}}' "$NAME" 2>/dev/null || true)
   running=$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null || echo false)
   if [ "$have" != "$want" ] || [ "$running" != true ]; then
-    if [ -n "$(ss -ltnH "sport = :$PORT")" ] && [ "$running" != true ]; then
-      echo "port $PORT is taken: set CODER_PORT" >&2; exit 1
-    fi
     docker rm -f "$NAME" >/dev/null 2>&1 || true
-    vision=()
-    [ -z "$MMPROJ" ] || vision=(--mmproj "/m/${MMPROJ##*/}")
-    docker run -d --name "$NAME" --restart unless-stopped --gpus "device=$uuid" \
-      -p "127.0.0.1:$PORT:8080" --mount "type=bind,source=$G,target=/m,readonly" \
-      --label "coder.config=$want" "$IMAGE" \
-      -m "/m/${SRC##*/}" "${vision[@]}" --alias "$SERVED" --jinja -ngl 99 -fa on -ctk q8_0 -ctv q8_0 \
-      -np "$PAR" -c $((CTX * PAR)) -t 4 --host 0.0.0.0 --port 8080 >/dev/null
-    echo "started $NAME on the $GPU (127.0.0.1:$PORT), loading the model"
+    mkdir -p "$C/run"
+    vision=""
+    [ -z "$MMPROJ" ] || vision="--mmproj /m/${MMPROJ##*/}"
+    # sh: a socket left by a stopped server would block the next one from listening
+    docker run -d --name "$NAME" --restart unless-stopped --gpus "device=$uuid" --network none --no-healthcheck \
+      --mount "type=bind,source=$G,target=/m,readonly" --mount "type=bind,source=$C/run,target=/s" \
+      --label "coder.config=$want" --entrypoint sh "$IMAGE" -c "rm -f /s/$NAME.sock; exec /app/llama-server \
+      -m /m/${SRC##*/} $vision --alias $SERVED --jinja -ngl 99 -fa on -ctk q8_0 -ctv q8_0 \
+      -np $PAR -c $((CTX * PAR)) -t 4 --host /s/$NAME.sock" >/dev/null
+    echo "started $NAME on the $GPU, no network, loading the model"
+  fi
+  fwd="$SOCAT|$PORT|$C/run"
+  if [ "$(docker inspect -f '{{index .Config.Labels "coder.config"}}' "$FWD" 2>/dev/null || true)" != "$fwd" ] ||
+    [ "$(docker inspect -f '{{.State.Running}}' "$FWD" 2>/dev/null || echo false)" != true ]; then
+    docker rm -f "$FWD" >/dev/null 2>&1 || true
+    if [ -n "$(ss -ltnH "sport = :$PORT")" ]; then echo "port $PORT is taken: set CODER_PORT" >&2; exit 1; fi
+    docker run -d --name "$FWD" --restart unless-stopped -p "127.0.0.1:$PORT:8080" \
+      --mount "type=bind,source=$C/run,target=/s" --label "coder.config=$fwd" "$SOCAT" \
+      TCP-LISTEN:8080,fork,reuseaddr UNIX-CONNECT:/s/$NAME.sock >/dev/null
+    echo "published it on 127.0.0.1:$PORT ($FWD)"
   fi
   [ "${2:-}" = --wait ] || { echo "loading in the background: coder.sh status"; exit 0; }
   for _ in $(seq 150); do api /health >/dev/null 2>&1 && break; sleep 2; done

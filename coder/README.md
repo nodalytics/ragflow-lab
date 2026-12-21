@@ -211,7 +211,11 @@ switching.
   - `coder-llama`, image `ghcr.io/ggml-org/llama.cpp:server-cuda-b12627` (pinned: change `CODER_IMAGE` to move),
     restarted by Docker if it stops.
   - Only the RTX 4090 is visible inside, chosen by its name and fixed by its UUID.
-  - Port 127.0.0.1:11435, the same as Ollama's, so nginx did not change.
+  - **No network** (`--network none`): llama.cpp downloads any image URL a request names, so with a network any key
+    could make the lab fetch its private addresses. Images must be sent inline (base64 `data:` URLs, as opencode and
+    Claude Code do); a URL gets `400 cannot resolve host`. Checked 2026-12-21.
+  - It serves on a Unix socket, `~/coder/run/coder-llama.sock`. `coder-llama-port` (socat, pinned by digest) publishes
+    that on 127.0.0.1:11435, Ollama's old port, so nginx did not change.
   - The model files are in `~/coder/gguf`, read-only inside: the model (16.6 GB) and its vision projector (0.9 GB),
     each checked against Hugging Face's sha256. Ollama's old store, `~/coder/models`, stays until `coder.sh purge`.
 - **Memory:**
