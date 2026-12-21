@@ -81,6 +81,18 @@ guard)
   proc=$(proc_of)
   [ -z "$problem" ] && [ -n "$loaded" ] && [ "$proc" != "100% GPU" ] && problem="$loaded runs on $proc"
   [ -z "$problem" ] && { echo "guard: ok${loaded:+ ($loaded, $proc)}"; exit 0; }
+  # a spill because other programs hold memory on this GPU is not fixed by a restart, which would only cut off
+  # whoever is mid-request: alert and name them (2026-12-21: another project's simulations, 386 MB each)
+  uuid=$(gpu_uuid)
+  others=$(nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits 2>/dev/null |
+    awk -F', ' -v u="$uuid" '$1 == u {print $2, $3}' | while read -r pid mb; do
+      d=$(readlink "/proc/$pid/cwd" 2>/dev/null)
+      case $(cat "/proc/$pid/comm" 2>/dev/null) in llama-server | ollama) ;; *) echo "$pid:${mb}MB:${d/#$HOME/\~}" ;; esac
+    done | tr '\n' ' ')
+  if [ -n "$others" ] && [ "${problem#*runs on}" != "$problem" ]; then
+    bash "$ALERT" coder-crowded "coder: $problem because other programs hold memory on the $GPU (pid:memory:folder): $others"
+    exit 1
+  fi
   last=$C/guard.restarted
   if [ -f "$last" ] && [ $(($(date +%s) - $(stat -c %Y "$last"))) -lt 1800 ]; then
     bash "$ALERT" coder-gpu "coder: $problem, and a restart in the last 30 minutes did not fix it"
