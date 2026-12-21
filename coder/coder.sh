@@ -86,11 +86,11 @@ guard)
   uuid=$(gpu_uuid)
   others=$(nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits 2>/dev/null |
     awk -F', ' -v u="$uuid" '$1 == u {print $2, $3}' | while read -r pid mb; do
-      d=$(readlink "/proc/$pid/cwd" 2>/dev/null)
-      case $(cat "/proc/$pid/comm" 2>/dev/null) in llama-server | ollama) ;; *) echo "$pid:${mb}MB:${d/#$HOME/\~}" ;; esac
+      c=$(cat "/proc/$pid/comm" 2>/dev/null)  # no folders: the alert may leave the lab; ls -l /proc/PID/cwd finds them
+      case $c in llama-server | ollama) ;; *) echo "$pid:${mb}MB:$c" ;; esac
     done | tr '\n' ' ')
   if [ -n "$others" ] && [ "${problem#*runs on}" != "$problem" ]; then
-    bash "$ALERT" coder-crowded "coder: $problem because other programs hold memory on the $GPU (pid:memory:folder): $others"
+    bash "$ALERT" coder-crowded "coder: $problem because other programs hold memory on the $GPU (pid:memory:program): $others"
     exit 1
   fi
   last=$C/guard.restarted
