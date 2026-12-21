@@ -64,6 +64,38 @@ status)
   [ -f "$KEYS" ] && echo "keys: $(awk '{print $1}' "$KEYS" | tr '\n' ' ')"
   exit 0 ;;
 
+guard)
+  # The container can lose its GPU (NVML "Unknown Error" after a host systemd reload) and Ollama then serves from the
+  # CPU without failing: on 2026-12-21 it had used 23 cores for days with nothing alerting. Restart it then, and
+  # reload the model it had, at most once in 30 minutes; a fault that survives the restart is an alert, not a loop.
+  docker inspect "$NAME" >/dev/null 2>&1 || { echo "guard: no $NAME container"; exit 0; }
+  ALERT="$(dirname "$0")/../deploy/alert.sh"
+  proc_of() { docker exec "$NAME" ollama ps 2>/dev/null | awk 'NR == 2' | grep -oE '[0-9]+%(/[0-9]+%)? [A-Z/]+' || true; }
+  problem=""
+  docker exec "$NAME" nvidia-smi -L >/dev/null 2>&1 || problem="the container cannot reach the GPU"
+  loaded=$(docker exec "$NAME" ollama ps 2>/dev/null | awk 'NR == 2 {print $1}')
+  proc=$(proc_of)
+  [ -z "$problem" ] && [ -n "$loaded" ] && [ "$proc" != "100% GPU" ] && problem="$loaded runs on $proc"
+  [ -z "$problem" ] && { echo "guard: ok${loaded:+ ($loaded, $proc)}"; exit 0; }
+  last=$C/guard.restarted
+  if [ -f "$last" ] && [ $(($(date +%s) - $(stat -c %Y "$last"))) -lt 1800 ]; then
+    bash "$ALERT" coder-gpu "coder: $problem, and a restart in the last 30 minutes did not fix it"
+    exit 1
+  fi
+  touch "$last"
+  echo "guard: $problem; restarting $NAME"
+  docker restart "$NAME" >/dev/null
+  for _ in $(seq 30); do api /api/tags >/dev/null 2>&1 && break; sleep 2; done
+  model=${loaded:-$FIRST}
+  curl -fsS -m 600 "http://127.0.0.1:$PORT/api/generate" -d "{\"model\":\"$model\",\"keep_alive\":-1}" >/dev/null 2>&1 || true
+  proc=$(proc_of)
+  if [ "$proc" = "100% GPU" ]; then
+    bash "$ALERT" coder-restarted "coder: $problem; restarted, $model is back on the GPU"
+  else
+    bash "$ALERT" coder-gpu "coder: $problem; restarted, but $model runs on ${proc:-nothing}"
+    exit 1
+  fi ;;
+
 down)
   docker rm -f "$NAME" >/dev/null 2>&1 && echo "stopped" || echo "not running" ;;
 

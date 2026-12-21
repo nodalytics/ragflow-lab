@@ -30,6 +30,11 @@ if ! git fetch -q origin main 2>>"$LOG"; then log "FAILED fetching main"; exit 1
 commit=$(git rev-parse --short origin/main)
 # which services are on: deploy/services in the checkout (one name per line)
 enabled() { grep -qx "$1" "$C/deploy/services" 2>/dev/null; }
+# health checks on every run, deployed or not: watch.sh alerts; guard also restarts a coder that lost its GPU
+{
+  bash "$C/deploy/watch.sh"
+  if enabled coder; then bash "$C/coder/coder.sh" guard; fi
+} 2>&1 | grep -v -E '^(watch|guard): ok' | while read -r line; do log "$line"; done
 release=off
 installed=off
 if enabled ragflow; then

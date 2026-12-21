@@ -95,6 +95,29 @@ the services listed in `deploy/services`: RAGFlow first, then the coding models.
 
 The coding models' settings are at the top of `coder/coder.sh`.
 
+### Health checks and alerts
+
+Every run of the deploy job (every 5 minutes) also checks the lab, whether or not anything is deployed. They exist
+because faults here fail silently. On 2026-12-21 the coder container had lost its GPU (`nvidia-smi` inside it:
+`NVML: Unknown Error`), and Ollama answered from the CPU for days on 23 of the lab's 64 cores, with nothing alerting.
+
+- **`coder/coder.sh guard`** fixes that fault. It runs if the container can't reach its GPU, or if the loaded model is
+  not 100% on the GPU. It restarts the container, reloads the same model and checks again. It restarts at most once in
+  30 minutes; a fault that survives a restart becomes an alert rather than a restart loop.
+- **`deploy/watch.sh`** only alerts, because other projects' containers run on the lab too. It checks:
+  - that the host's GPU driver works;
+  - that every running container that asked for a GPU can still reach it;
+  - that every Ollama model in any container is 100% on the GPU;
+  - that the 15-minute load stays at or below 1.5 per core (if not, it names the three heaviest processes);
+  - that no disk is more than 90% full.
+- **`deploy/alert.sh`** writes each alert to `~/ragflow/lab/alerts.log` on the lab. The same alert repeats at most once
+  an hour. To have alerts pushed to a phone, put `ALERT_URL=https://ntfy.sh/<a long random topic>` (or any URL that
+  takes a plain-text POST) in `~/ragflow/lab/alert.env` on the lab. That file can also set `WATCH_LOAD` and
+  `WATCH_DISK`. Keep it off this repo: anyone with the URL can read and post to it.
+
+Read recent alerts with `tail ~/ragflow/lab/alerts.log`. Fixes and alerts also appear in the deploy log,
+`~/ragflow/lab/cd.log`.
+
 ## Security: this repo is public
 
 - **Never in the repo:** the lab's address, login and key (`.secrets/`, ignored by git), passwords, and API keys.
