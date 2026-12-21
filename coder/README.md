@@ -1,13 +1,13 @@
 # Coding models on the lab
 
 Coding models for opencode and other agents run on the lab's RTX 4090. They are served by llama.cpp's server
-(Ollama until 2026-12-21), two people at once, each with the full context. It speaks OpenAI's chat API with tool calls, so agents can edit files and run commands through them. It also speaks Anthropic's
+(Ollama until 2026-12-21), two people at once, each with a 163,840-token context. It speaks OpenAI's chat API with tool calls, so agents can edit files and run commands through them. It also speaks Anthropic's
 Messages API. They run at **https://coder.stbfarm.org/v1**, and every request needs an API key. They are set up,
 deployed and checked the same way as RAGFlow, by the same CI/CD ([../README.md](../README.md)).
 
 | Model name | What it is | Context | Speed on the 4090 |
 |---|---|---|---|
-| `qwen3.8-abliterated:27b` (**the only model**, always loaded) | Qwen3.8 27B with its refusals removed (huihui-ai's abliterated GGUF, 4-bit, 16.6 GB) | 98,304 | 46 tok/s, 50 with thinking |
+| `qwen3.8-abliterated:27b` (**the only model**, always loaded) | Qwen3.8 27B with its refusals removed (huihui-ai's abliterated GGUF, 4-bit, 16.6 GB) | 163,840 per person | 46 tok/s, 50 with thinking |
 
 Since 2026-12-21 it is the only model served: the stock `qwen3.8:27b` was removed, so no request swaps the loaded
 model out. The stock model was faster (67 tok/s, 109 with thinking; a median 220 s a hard coding task against 530 s,
@@ -88,7 +88,7 @@ the file (`{file:...}`).
           "name": "Qwen3.8 27B abliterated (lab 4090)",
           "tool_call": true,
           "reasoning": true,
-          "limit": { "context": 98304, "output": 16384 }
+          "limit": { "context": 163840, "output": 16384 }
         }
       }
     }
@@ -117,7 +117,7 @@ explained the fix.
 
 ### Good to know
 
-- **Two requests at once,** each with the full 98,304-token context. A third waits for a free slot. Ollama, which
+- **Two requests at once,** each with a 163,840-token context (98,304 until 2026-12-21). A third waits for a free slot. Ollama, which
   served the coder until 2026-12-21, could serve only one: it logs "model architecture does not currently support
   parallel requests" for the Qwen 3.8 models' hybrid architecture (`qwen35`). llama.cpp serves them in parallel: two
   test requests ran side by side in 18.0 s, against 24.8 s when the second had to wait (measured on the 3090).
@@ -219,9 +219,10 @@ switching.
   - The model files are in `~/coder/gguf`, read-only inside: the model (16.6 GB) and its vision projector (0.9 GB),
     each checked against Hugging Face's sha256. Ollama's old store, `~/coder/models`, stays until `coder.sh purge`.
 - **Memory:**
-  - Two slots of 98,304 tokens each, reserved at start, so memory does not grow under load: about 24.0 of the
-    card's 24.5 GB with vision. Three slots at that size do not fit.
-  - Flash attention and an 8-bit KV cache; `-t 4` CPU threads, since the GPU does the work.
+  - Two slots of 163,840 tokens each, reserved at start, so memory does not grow under load: about 23.8 of the
+    card's 24.5 GB with vision. Three slots do not fit.
+  - Flash attention and a 4-bit KV cache (`CODER_CACHE=q4_0`); `-t 4` CPU threads, since the GPU does the work.
+  - See "Context size" below for how 163,840 was chosen.
 - **Sharing the lab:**
   - The research pipeline only takes a GPU with under 2 GB in use, so it leaves the 4090 alone while a model is
     loaded, and keeps the RTX PRO 6000 and the 3090.
@@ -250,14 +251,30 @@ The lab disk was 99% full, with 17 GB free. To make room, these were deleted, al
 After the two coding models (34 GB), about 15 GB is free. Elasticsearch, inside RAGFlow, stops accepting documents
 below 5 GB free.
 
-## To do
+## Context size (measured 2026-12-21)
 
-- [ ] **A 196k context with a 4-bit cache** (2026-11-27). The 98,304-token limit is the 4090's memory, not the model:
-      Qwen3.8 27B reads 262,144 tokens natively (`qwen35.context_length` from Ollama's `/api/show`). It is a hybrid
-      model, with full attention in 1 layer of 4 (16 of 65; 4 KV heads of 256), so its context cache is small, about
-      35 KB a token at the present `q8_0` and about 18 KB at `q4_0` (an estimate). Try `CODER_CONTEXT=196608` with
-      a `q4_0` cache (`-ctk q4_0 -ctv q4_0` in `coder.sh`): about the same 3.4 GB cache as today's 98k at `q8_0`, so it should
-      fit the 4090 fully (`up --wait` refuses a model that spills). Then raise the opencode `limit.context` above,
-      and measure memory, speed, and the time to the first token on a long prompt. Costs: a small loss of accuracy
-      far back in a long context, and a restart of the coder service (about a minute). The full 262k would need the
-      RTX PRO 6000 (the research GPU) or a split over two cards.
+The limit is the card's memory, not the model: Qwen3.8 27B reads 262,144 tokens. The model and vision projector take
+about 17.5 GB, leaving about 7 GB for the context cache, which costs about 35 KB a token at `q8_0` and 17.6 KB at
+`q4_0` (measured: two slots of 262k at `q4_0` asked for 9.2 GB). Each was started on the idle 3090, which has the
+same 24 GB as the 4090, with llama.cpp b12627 and vision on:
+
+| Setup | Fits? | Memory |
+|---|---|---|
+| 2 × 98,304, `q8_0` (before 2026-12-21) | yes | 24.0 GB |
+| **2 × 163,840, `q4_0` (now)** | **yes** | **23.8 GB** |
+| 2 × 180,224 or 196,608, `q4_0` | no, not even without vision or with `-ub 256` | |
+| 2 × 262,144, `q4_0` | no: the cache alone is 9.2 GB | |
+| 1 × 262,144, `q4_0` (the model's full context, one person at a time) | yes | 22.4 GB |
+
+**The 4-bit cache cost nothing measurable.** Five codes were hidden at depths 5% to 95% of a 160,965-token prompt
+(`~/scratch/kbench/needle.py` on the lab):
+
+| Cache | Recall | Reading | Writing |
+|---|---|---|---|
+| `q4_0`, 2 × 163,840 | 5 of 5 | 733 tok/s | 20.0 tok/s |
+| `q8_0`, 1 × 196,608 | 5 of 5 | 712 tok/s | 20.0 tok/s |
+
+One recall test is not proof: some loss far back in long real conversations is possible. Set `CODER_CACHE=q8_0` and
+`CODER_CONTEXT=98304` to go back. A prompt that long takes nearly 4 minutes before the first word on the 3090 (the
+4090 is somewhat quicker), so a full context is slow whatever the cache. The full 262k for two people would need the
+RTX PRO 6000 (the research GPU) or a split over two cards.

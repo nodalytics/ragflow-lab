@@ -2,7 +2,7 @@
 # The coding model on the lab: llama.cpp's server in Docker on one GPU, serving an OpenAI-compatible API and Anthropic's
 # Messages API on 127.0.0.1, published at https://coder.stbfarm.org behind API keys. Run by ../lab.sh coder ..., by the
 # CD step (../deploy/cd.sh) and by CI (check). Ollama served it until 2026-12-21; it serves this model architecture
-# (qwen35) one request at a time, and llama.cpp serves CODER_PARALLEL at once, each with the full context.
+# (qwen35) one request at a time, and llama.cpp serves CODER_PARALLEL at once, each with CODER_CONTEXT.
 #   coder.sh up [--wait]      fetch the model if missing, start the server; --wait: until it answers
 #   coder.sh status           container, GPU, slots and health
 #   coder.sh guard            restart a server that lost its GPU or stopped answering (deploy/cd.sh, every 5 minutes)
@@ -15,8 +15,9 @@
 #                  abliterated Qwen3.8 27B, UD-DW-Q4_K_M, 16.6 GB). Checked against Hugging Face's sha256
 #   CODER_MMPROJ   REPO/FILE of its vision projector, empty for text only (default: the same repo's mmproj, 0.9 GB)
 #   CODER_GPU      which GPU, by a word of its name (default 4090)
-#   CODER_CONTEXT  context per request in tokens (default 98304)
-#   CODER_PARALLEL requests served at once, each with CODER_CONTEXT (default 2: 22.9 of the 24 GB; 3 does not fit)
+#   CODER_CONTEXT  context per request in tokens (default 163840; the most two fit on 24 GB with CODER_CACHE q4_0)
+#   CODER_CACHE    KV cache type: q4_0 (default; matched q8_0 on a 161k recall test) or q8_0 (half the context)
+#   CODER_PARALLEL requests served at once, each with CODER_CONTEXT (default 2, 23.8 of the 24 GB; 3 does not fit)
 #   CODER_PORT     the lab port, on 127.0.0.1 (default 11435)
 #   CODER_IMAGE    the llama.cpp server image (default pinned: ghcr.io/ggml-org/llama.cpp:server-cuda-b12627)
 #   CODER_DIR      model files and keys (default ~/coder)
@@ -32,7 +33,8 @@ HF=huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF
 MODEL=${CODER_MODEL:-qwen3.8-abliterated:27b=$HF/Huihui-Qwen3.8-27B-abliterated-UD-DW-Q4_K_M.gguf}
 MMPROJ=${CODER_MMPROJ-$HF/mmproj-model-bf16.gguf}
 GPU=${CODER_GPU:-4090}
-CTX=${CODER_CONTEXT:-98304}
+CTX=${CODER_CONTEXT:-163840}
+CACHE=${CODER_CACHE:-q4_0}
 PAR=${CODER_PARALLEL:-2}
 PORT=${CODER_PORT:-11435}
 IMAGE=${CODER_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda-b12627}
@@ -50,12 +52,13 @@ gpu_uuid() {
   nvidia-smi --query-gpu=uuid,name --format=csv,noheader | awk -F', ' -v g="$GPU" 'index($2, g) {print $1; exit}'
 }
 # the settings that decide whether a running container can be kept
-config() { printf '%s|%s|%s|%s|%s|%s|%s' "$IMAGE" "$(gpu_uuid)" "$SRC" "$MMPROJ" "$CTX" "$PAR" "v3"; }
+config() { printf '%s|%s|%s|%s|%s|%s|%s|%s' "$IMAGE" "$(gpu_uuid)" "$SRC" "$MMPROJ" "$CTX" "$PAR" "$CACHE" "v3"; }
 
 check_settings() {
   case $SRC in */*/*.gguf) ;; *) echo "CODER_MODEL must be NAME=REPO/FILE.gguf" >&2; exit 1 ;; esac
   case $MMPROJ in '' | */*/*.gguf) ;; *) echo "CODER_MMPROJ must be REPO/FILE.gguf or empty" >&2; exit 1 ;; esac
   case "$MODEL$MMPROJ" in *[!A-Za-z0-9._:/=-]*) echo "bad characters in CODER_MODEL or CODER_MMPROJ" >&2; exit 1 ;; esac
+  case "$CACHE" in q4_0 | q8_0 | f16) ;; *) echo "CODER_CACHE must be q4_0, q8_0 or f16" >&2; exit 1 ;; esac
   [ "$CTX" -ge 8192 ] || { echo "CODER_CONTEXT $CTX is too small for a coding agent" >&2; exit 1; }
   case $PAR in [1-8]) ;; *) echo "CODER_PARALLEL $PAR: 1 to 8" >&2; exit 1 ;; esac
   echo "model: $SERVED ($SRC${MMPROJ:+, vision}), GPU: $GPU, $PAR at once x $CTX tokens, port 127.0.0.1:$PORT, image: $IMAGE"
@@ -191,7 +194,7 @@ up)
     docker run -d --name "$NAME" --restart unless-stopped --gpus "device=$uuid" --network none --no-healthcheck \
       --mount "type=bind,source=$G,target=/m,readonly" --mount "type=bind,source=$C/run,target=/s" \
       --label "coder.config=$want" --entrypoint sh "$IMAGE" -c "rm -f /s/$NAME.sock; exec /app/llama-server \
-      -m /m/${SRC##*/} $vision --alias $SERVED --jinja -ngl 99 -fa on -ctk q8_0 -ctv q8_0 \
+      -m /m/${SRC##*/} $vision --alias $SERVED --jinja -ngl 99 -fa on -ctk $CACHE -ctv $CACHE \
       -np $PAR -c $((CTX * PAR)) -t 4 --host /s/$NAME.sock" >/dev/null
     echo "started $NAME on the $GPU, no network, loading the model"
   fi
