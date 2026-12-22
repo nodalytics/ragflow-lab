@@ -92,6 +92,13 @@ others_on_gpu() {
     done | tr '\n' ' '
 }
 
+server_on_gpu() {
+  nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader 2>/dev/null |
+    awk -F', ' -v u="$(gpu_uuid)" '$1 == u {print $2}' | while read -r pid; do
+      [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = llama-server ] && echo yes
+    done | grep -q yes
+}
+
 case $CMD in
 check)
   check_settings
@@ -103,6 +110,7 @@ status)
   printf 'health: %s\n' "$(api /health 2>/dev/null || echo FAILED)"
   printf 'busy slots: %s\n' "$(api /slots 2>/dev/null | python3 -c 'import json,sys; s=json.load(sys.stdin); print(sum(1 for x in s if x.get("is_processing")), "of", len(s))' 2>/dev/null || echo '?')"
   printf 'api /v1/models: %s\n' "$(api /v1/models >/dev/null 2>&1 && echo ok || echo FAILED)"
+  printf 'server on the %s: %s\n' "$GPU" "$(server_on_gpu && echo yes || echo 'NO (running on the CPU)')"
   printf 'others on the %s: %s\n' "$GPU" "$(others_on_gpu)"
   [ -f "$KEYS" ] && echo "keys: $(awk '{print $1}' "$KEYS" | tr '\n' ' ')"
   exit 0 ;;
@@ -117,6 +125,8 @@ guard)
   problem=""
   docker exec "$NAME" nvidia-smi -L >/dev/null 2>&1 || problem="the container cannot reach the GPU"
   [ -z "$problem" ] && ! api /health >/dev/null 2>&1 && problem="the server does not answer /health"
+  # a server started while CUDA was down falls back to the CPU and stays there (2026-12-22: 524s through the tunnel)
+  [ -z "$problem" ] && ! server_on_gpu && problem="the server holds no memory on the $GPU (it is running on the CPU)"
   [ -z "$problem" ] && { echo "guard: ok"; exit 0; }
   others=$(others_on_gpu)
   if [ -n "$others" ] && [ "$problem" != "the container cannot reach the GPU" ]; then
